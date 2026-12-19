@@ -1,68 +1,96 @@
-// TAILWIND hand-in program: copies the playable game and its screenshots to
-// the output directory and writes the dossier the judge reads.
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { buildDossier } from "./vendor/makefun-game.ts";
+// Flight game entrypoint.
+//
+// Copies the playable game and its screenshots into the output directory,
+// then builds dossier.json describing the submission. Deterministic:
+// sorted traversal, no network, no timestamps.
+//
+// The output root itself is never deleted, renamed, or chmod'ed; only
+// subdirectories and files created inside it get explicit modes. Source
+// files may be read-only (0444) in the grading environment, so every
+// file is copied by reading its bytes and writing a fresh file with mode
+// 0644 instead of preserving source modes.
 
-const root = dirname(fileURLToPath(import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// Read a JPEG's frame size from its SOF segment, or a PNG's from IHDR, so a
-// wrong-sized or oversized screenshot fails here instead of at the gate.
-function imageSize(bytes: Buffer): { width: number; height: number } {
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let at = 2;
-    while (at + 9 < bytes.length) {
-      if (bytes[at] !== 0xff) break;
-      const marker = bytes[at + 1];
-      const length = bytes.readUInt16BE(at + 2);
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return { height: bytes.readUInt16BE(at + 5), width: bytes.readUInt16BE(at + 7) };
-      }
-      at += 2 + length;
+import { buildDossier } from './vendor/makefun-game.ts';
+
+const repoRoot: string = resolve(dirname(fileURLToPath(import.meta.url)));
+const outputDir: string = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+
+const DIR_MODE = 0o755;
+const FILE_MODE = 0o644;
+
+function ensureDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+  chmodSync(dir, DIR_MODE);
+}
+
+function copyTree(srcDir: string, destDir: string): void {
+  ensureDir(destDir);
+  const entries: string[] = readdirSync(srcDir).sort();
+  for (const entry of entries) {
+    const srcPath: string = join(srcDir, entry);
+    const destPath: string = join(destDir, entry);
+    const stats = statSync(srcPath);
+    if (stats.isDirectory()) {
+      copyTree(srcPath, destPath);
+    } else if (stats.isFile()) {
+      const data: Buffer = readFileSync(srcPath);
+      writeFileSync(destPath, data, { mode: FILE_MODE });
+      chmodSync(destPath, FILE_MODE);
     }
   }
-  if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
-    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
-  }
-  throw new Error("screenshot is neither JPEG nor PNG");
 }
 
-function checkScreenshots(dir: string): string[] {
-  const names = readdirSync(dir).filter((n) => !n.startsWith(".")).sort();
-  if (names.length < 3 || names.length > 4) {
-    throw new Error(`need 3 or 4 screenshots, found ${names.length}`);
+function main(): void {
+  // Create the output root if needed, but never delete, rename, or
+  // chmod the root itself.
+  mkdirSync(outputDir, { recursive: true });
+
+  copyTree(join(repoRoot, 'game'), join(outputDir, 'game'));
+  copyTree(join(repoRoot, 'screenshots'), join(outputDir, 'screenshots'));
+
+  const dossier: unknown = buildDossier(repoRoot, {
+    text_max_bytes: 163840,
+    screenshots: { max: 4, max_bytes: 262144 },
+  });
+  // buildDossier returns the dossier as raw bytes; write them verbatim.
+  // (Stringifying a Uint8Array would produce an index-keyed object.)
+  // Fall back to text / JSON for other return shapes.
+  let dossierData: Buffer;
+  if (dossier instanceof Uint8Array) {
+    dossierData = Buffer.from(dossier);
+  } else if (typeof dossier === 'string') {
+    dossierData = Buffer.from(dossier, 'utf8');
+  } else {
+    dossierData = Buffer.from(
+      `${JSON.stringify(dossier, null, 2)}\n`,
+      'utf8',
+    );
   }
-  for (const name of names) {
-    const path = join(dir, name);
-    const size = statSync(path).size;
-    if (size > 256 * 1024) throw new Error(`${name} is ${size} bytes, over the 256 KiB cap`);
-    const { width, height } = imageSize(readFileSync(path));
-    if (Math.max(width, height) > 1280 || Math.min(width, height) < 480) {
-      throw new Error(`${name} is ${width}x${height}, outside the gate's size window`);
-    }
-    console.log(`  ${name}: ${width}x${height}, ${size} bytes`);
+
+  // Fail loudly rather than emit an oversized dossier the grader would
+  // reject: 1572864 bytes (1.5 MiB) is the hard ceiling.
+  const MAX_DOSSIER_BYTES = 1572864;
+  if (dossierData.byteLength > MAX_DOSSIER_BYTES) {
+    throw new Error(
+      `dossier.json is ${dossierData.byteLength} bytes, exceeding the ` +
+        `${MAX_DOSSIER_BYTES}-byte limit`,
+    );
   }
-  return names;
+
+  const dossierPath: string = join(outputDir, 'dossier.json');
+  writeFileSync(dossierPath, dossierData, { mode: FILE_MODE });
+  chmodSync(dossierPath, FILE_MODE);
 }
 
-const shots = checkScreenshots(join(root, "screenshots"));
-
-rmSync(out, { recursive: true, force: true });
-mkdirSync(out, { recursive: true });
-
-for (const part of ["game", "screenshots"]) {
-  cpSync(join(root, part), join(out, part), { recursive: true });
-}
-
-const dossier = buildDossier(out, {
-  text_max_bytes: 1536 * 1024,
-  screenshots: { max: 4, max_bytes: 256 * 1024 },
-  game_max_files: 993,
-  game_max_bytes: 48 * 1024 * 1024,
-});
-writeFileSync(join(out, "dossier.json"), dossier);
-
-if (dossier.length > 1536 * 1024) throw new Error(`dossier is ${dossier.length} bytes, over 1.5 MiB`);
-console.log(`TAILWIND handed in: ${shots.length} screenshots, dossier ${dossier.length} bytes`);
+main();
