@@ -1,0 +1,20 @@
+/* TAILWIND page shell: the canvas is the game; the page just frames it. */
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  background: radial-gradient(120% 120% at 50% 0%, #175d7a 0%, #0a2c3f 70%);
+  display: grid; place-items: center; min-height: 100vh;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+#stage { position: relative; line-height: 0; }
+#sky {
+  display: block; border-radius: 14px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55), 0 0 0 3px rgba(255, 217, 77, 0.35);
+  background: #7ec8ee;
+}
+#fallback {
+  position: absolute; inset: auto 24px 18px 24px; line-height: 1.45;
+  color: #0d2b3a; background: rgba(250, 246, 232, 0.92);
+  border-radius: 10px; padding: 10px 14px; font-size: 15px;
+}
+script + #fallback, #stage:has(canvas) #fallback { display: none; }
